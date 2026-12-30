@@ -49,6 +49,37 @@ Raw output: `bench/results-uhd-sgemm-untuned.txt`, `bench/results-uhd-sgemm-tune
 
 Note: on Windows/MinGW, use OpenBLAS itself as the FlexiBLAS backend (`FLEXIBLAS=<path>\libopenblas.dll`). FlexiBLAS's wrapper backend `libflexiblas_openblasopenmp.dll` exports no BLAS symbols of its own and `GetProcAddress` does not search its dependencies, so every routine silently falls back to the reference NETLIB code (about 4 GFLOP/s at n=1024).
 
+## Mali engine (Android, no SYCL)
+
+`engine/mali_engine.c` is a second engine with the same C interface, for Arm Mali GPUs through plain OpenCL. The hook loads it with `SYCL_ENGINE_LIBRARY=libmali_engine.so`. It computes `sgemm` and declines `dgemm`.
+
+| `MALI_ENGINE_PRECISION` | Computes | Relative error (rms) |
+|---|---|---|
+| `single` (default) | everything in 32 bits | 2e-7, like a CPU BLAS |
+| `mixed` | factors rounded to 16 bits, sums in 32 | 3e-4 |
+| `half` | everything in 16 bits, slices added up in 32 | up to 2e-3 |
+
+`mixed` and `half` are faster but do not deliver what callers of `sgemm` expect, so they must be asked for; `test/gemm_check.c` rightly fails with `half`. They scale both factors by powers of two, so large and small values neither overflow nor vanish as a whole, and hand infinities and NaN back to the host BLAS.
+
+Square `sgemm` through FlexiBLAS on a Galaxy Note 8 (Exynos 8895, Mali-G71 MP20, driver r16p0, LineageOS 23.2), GFLOP/s including packing and copying, median of 5, 2026-12-30, OpenBLAS 0.3.31 on the four big cores:
+
+| n | OpenBLAS | single | mixed | half |
+|---|---|---|---|---|
+| 256 | 48 | 11 to 19 | 16 | 17 |
+| 512 | 47 | 34 | 43 | 61 |
+| 768 | 51 | 58 | 75 | 85 |
+| 1024 | 53 | 74 | 105 | 126 |
+| 2048 | 53 | 95 | 141 | 177 |
+
+The first call compiles the kernel (about 0.1 s). By default calls below 2*768^3 (`single`) or 2*512^3 operations stay on the CPU.
+
+Building: `android/build_flexiblas.py` compiles FlexiBLAS without LAPACK with the NDK from a directory configured on the PC (`-DLAPACK=OFF -DTESTS=OFF -DEXAMPLES=OFF -DBLAS_AUTO_DETECT=OFF -DLTO=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_INSTALL_PREFIX=<directory on the phone>`); no Fortran compiler for the phone is needed, OpenBLAS takes the place of the reference BLAS. FlexiBLAS must contain mpimd-csc/flexiblas#108, else loading the hook crashes at the start. `android/build.sh` builds hook, engine and tests. On the phone:
+
+    export LD_LIBRARY_PATH=$PWD/lib:$PWD/lib/flexiblas:$PWD/bin OMP_NUM_THREADS=4
+    FLEXIBLAS_HOOK=$PWD/bin/libflexiblas_hook_sycl.so SYCL_ENGINE_LIBRARY=libmali_engine.so taskset f0 bin/gemm_check
+
+`test/engine_check.c` calls an engine directly with random shapes, paddings, extreme values and several threads (tolerances used: 1e-6 single, 6e-4 mixed, 6e-3 half). Tested on this one phone only.
+
 ## License
 
 Apache-2.0
